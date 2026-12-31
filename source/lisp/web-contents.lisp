@@ -253,6 +253,23 @@ the page world; CEF isolated worlds are not exposed here."
 (defmethod close-dev-tools ((web-contents web-contents))
   (cl-cef-view-close-devtools (id web-contents)))
 
+(export-always 'media-access-continue)
+(defun media-access-continue (request-id allowed-permissions)
+  "Allow or deny media request REQUEST-ID.
+ALLOWED-PERMISSIONS is the granted bitmask. Zero cancels the request."
+  (cl-cef-media-access-continue request-id (or allowed-permissions 0)))
+
+(export-always 'permission-prompt-continue)
+(defun permission-prompt-continue (prompt-id result)
+  "Finish permission prompt PROMPT-ID with RESULT.
+RESULT is `:accept', `:deny', or `:dismiss'."
+  (cl-cef-permission-prompt-continue
+   prompt-id
+   (ecase result
+     (:accept 0)
+     (:deny 1)
+     (:dismiss 2))))
+
 (export-always 'set-images-enabled)
 (defmethod set-images-enabled ((web-contents web-contents) enabled)
   (cl-cef-view-set-images-enabled (id web-contents) (flag enabled)))

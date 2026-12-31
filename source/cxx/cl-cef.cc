@@ -15,6 +15,7 @@
 #include "include/cef_command_handler.h"
 #include "include/cef_command_ids.h"
 #include "include/cef_parser.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_request_context_handler.h"
 #include "include/cef_response_filter.h"
 #include "include/base/cef_build.h"
@@ -504,6 +505,54 @@ std::unordered_map<uint32_t, CefRefPtr<CefDownloadItemCallback>> g_download_call
 std::string g_download_directory;
 CefRefPtr<CefMenuModel> g_menu;
 std::atomic<cl_cef_event_callback> g_event_cb{nullptr};
+
+struct MediaAccessPending {
+  int view_id = 0;
+  uint32_t requested = 0;
+  CefRefPtr<CefMediaAccessCallback> callback;
+};
+
+struct PermissionPromptPending {
+  int view_id = 0;
+  CefRefPtr<CefPermissionPromptCallback> callback;
+};
+
+std::mutex g_permission_mu;
+std::unordered_map<int, MediaAccessPending> g_media_access;
+std::unordered_map<uint64_t, PermissionPromptPending> g_permission_prompts;
+std::atomic<int> g_next_media_request{1};
+
+void CancelViewPermissions(int view_id) {
+  std::vector<CefRefPtr<CefMediaAccessCallback>> media;
+  std::vector<CefRefPtr<CefPermissionPromptCallback>> prompts;
+  {
+    std::lock_guard<std::mutex> lock(g_permission_mu);
+    for (auto it = g_media_access.begin(); it != g_media_access.end();) {
+      if (it->second.view_id == view_id) {
+        media.push_back(it->second.callback);
+        it = g_media_access.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = g_permission_prompts.begin(); it != g_permission_prompts.end();) {
+      if (it->second.view_id == view_id) {
+        prompts.push_back(it->second.callback);
+        it = g_permission_prompts.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& callback : media) {
+    if (callback)
+      callback->Cancel();
+  }
+  for (auto& callback : prompts) {
+    if (callback)
+      callback->Continue(CEF_PERMISSION_RESULT_DISMISS);
+  }
+}
 std::atomic<cl_cef_scheme_callback> g_scheme_cb{nullptr};
 // Names registered with the global request context. An isolated context does
 // not inherit those factories, so a panel view would fail every lisp: fetch.
@@ -2055,7 +2104,8 @@ class Client : public CefClient,
                public CefResourceRequestHandler,
                public CefDownloadHandler,
                public CefContextMenuHandler,
-               public CefFocusHandler {
+               public CefFocusHandler,
+               public CefPermissionHandler {
  public:
   explicit Client(int view_id)
       : view_id_(view_id),
@@ -2074,6 +2124,7 @@ class Client : public CefClient,
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
 
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
                                 CefRefPtr<CefFrame> frame,
@@ -2685,6 +2736,67 @@ class Client : public CefClient,
     if (view)
       view->focused = true;
     Emit(view_id_, "{\"event\":\"focus\"}");
+  }
+
+  bool OnRequestMediaAccessPermission(CefRefPtr<CefBrowser> browser,
+                                      CefRefPtr<CefFrame> frame,
+                                      const CefString& requesting_origin,
+                                      uint32_t requested_permissions,
+                                      CefRefPtr<CefMediaAccessCallback> callback) override {
+    (void)browser;
+    (void)frame;
+    if (!callback)
+      return false;
+    int request_id = g_next_media_request.fetch_add(1);
+    {
+      std::lock_guard<std::mutex> lock(g_permission_mu);
+      g_media_access[request_id] = MediaAccessPending{view_id_, requested_permissions, callback};
+    }
+    int consumed = Emit(view_id_,
+                        std::string("{\"event\":\"media-access-permission\",\"requestId\":") +
+                            std::to_string(request_id) + ",\"origin\":" +
+                            JsonString(requesting_origin.ToString()) + ",\"permissions\":" +
+                            std::to_string(requested_permissions) + "}");
+    if (!consumed) {
+      std::lock_guard<std::mutex> lock(g_permission_mu);
+      g_media_access.erase(request_id);
+      callback->Cancel();
+    }
+    return true;
+  }
+
+  bool OnShowPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                              uint64_t prompt_id,
+                              const CefString& requesting_origin,
+                              uint32_t requested_permissions,
+                              CefRefPtr<CefPermissionPromptCallback> callback) override {
+    (void)browser;
+    if (!callback)
+      return false;
+    {
+      std::lock_guard<std::mutex> lock(g_permission_mu);
+      g_permission_prompts[prompt_id] = PermissionPromptPending{view_id_, callback};
+    }
+    int consumed = Emit(view_id_,
+                        std::string("{\"event\":\"permission-prompt\",\"promptId\":") +
+                            std::to_string(prompt_id) + ",\"origin\":" +
+                            JsonString(requesting_origin.ToString()) + ",\"permissions\":" +
+                            std::to_string(requested_permissions) + "}");
+    if (!consumed) {
+      std::lock_guard<std::mutex> lock(g_permission_mu);
+      g_permission_prompts.erase(prompt_id);
+      callback->Continue(CEF_PERMISSION_RESULT_DENY);
+    }
+    return true;
+  }
+
+  void OnDismissPermissionPrompt(CefRefPtr<CefBrowser> browser,
+                                 uint64_t prompt_id,
+                                 cef_permission_request_result_t result) override {
+    (void)browser;
+    (void)result;
+    std::lock_guard<std::mutex> lock(g_permission_mu);
+    g_permission_prompts.erase(prompt_id);
   }
 
  private:
@@ -4554,7 +4666,8 @@ void cl_cef_view_destroy(int id) {
   // view here, before CloseBrowser has destroyed the browser, hits
   // ~CefViewView's CHECK. OnBrowserDestroyed drops the view once that is done.
   // A browser that is still being created is closed from OnAfterCreated.
-  CallUI([record]() {
+  CallUI([record, id]() {
+    CancelViewPermissions(id);
     if (record->destroying)
       return;
     record->destroying = true;
@@ -5513,6 +5626,48 @@ void cl_cef_menu_add_separator(void) {
 void cl_cef_menu_add_item(int command_id, const char* label) {
   if (CefCurrentlyOn(TID_UI) && g_menu && label)
     g_menu->AddItem(command_id, label);
+}
+
+void cl_cef_media_access_continue(int request_id, unsigned int allowed_permissions) {
+  PostUI([request_id, allowed_permissions]() {
+    CefRefPtr<CefMediaAccessCallback> callback;
+    {
+      std::lock_guard<std::mutex> lock(g_permission_mu);
+      auto found = g_media_access.find(request_id);
+      if (found == g_media_access.end())
+        return;
+      callback = found->second.callback;
+      g_media_access.erase(found);
+    }
+    if (!callback)
+      return;
+    if (allowed_permissions)
+      callback->Continue(allowed_permissions);
+    else
+      callback->Cancel();
+  });
+}
+
+void cl_cef_permission_prompt_continue(unsigned long long prompt_id, int result) {
+  PostUI([prompt_id, result]() {
+    CefRefPtr<CefPermissionPromptCallback> callback;
+    {
+      std::lock_guard<std::mutex> lock(g_permission_mu);
+      auto found = g_permission_prompts.find(prompt_id);
+      if (found == g_permission_prompts.end())
+        return;
+      callback = found->second.callback;
+      g_permission_prompts.erase(found);
+    }
+    if (!callback)
+      return;
+    cef_permission_request_result_t answer = CEF_PERMISSION_RESULT_DENY;
+    if (result == 0)
+      answer = CEF_PERMISSION_RESULT_ACCEPT;
+    else if (result == 2)
+      answer = CEF_PERMISSION_RESULT_DISMISS;
+    callback->Continue(answer);
+  });
 }
 
 }  // extern "C"

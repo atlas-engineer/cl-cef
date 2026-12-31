@@ -204,6 +204,10 @@ void cl_cef_view_set_audio_muted(int id, int muted);
 int cl_cef_view_is_audio_muted(int id);
 void cl_cef_view_show_devtools(int id);
 void cl_cef_view_close_devtools(int id);
+/* ALLOWED 0 cancels the media request. Otherwise it is the granted bitmask. */
+void cl_cef_media_access_continue(int request_id, unsigned int allowed_permissions);
+/* RESULT is 0 accept, 1 deny, 2 dismiss. */
+void cl_cef_permission_prompt_continue(unsigned long long prompt_id, int result);
 void cl_cef_view_undo(int id);
 void cl_cef_view_redo(int id);
 void cl_cef_view_cut(int id);

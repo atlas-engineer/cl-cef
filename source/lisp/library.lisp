@@ -339,6 +339,14 @@
 (defcef "cl_cef_view_close_devtools" :void
   (id :int))
 
+(defcef "cl_cef_media_access_continue" :void
+  (request-id :int)
+  (allowed-permissions :unsigned-int))
+
+(defcef "cl_cef_permission_prompt_continue" :void
+  (prompt-id :unsigned-long-long)
+  (result :int))
+
 (defcef "cl_cef_view_undo" :void
   (id :int))
 
